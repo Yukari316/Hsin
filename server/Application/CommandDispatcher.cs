@@ -132,33 +132,45 @@ internal sealed class CommandDispatcher
         if (process.HasExited)
             throw new IOException($"MediaMTX exited after startup with code {process.ExitCode}.");
 
-        monitor.Start();
+        monitor.Start(app.Lifetime.ApplicationStopping);
         Log.Information(
             "Hsin listening on {Address}:{Port} with MediaMTX {Version}",
             configuration.Options.WebUi.ListenAddress,
             configuration.Options.WebUi.Port,
             selected.ReportedVersion);
+        bool webStarted = false;
         try
         {
-            Task webRun    = app.RunAsync();
+            // 不使用 app.RunAsync：它在返回前会按逆序提前释放 DI 单例，
+            // 会导致 MediaMtxProcessService 先于 RoomMonitor 被停止。
+            await app.StartAsync();
+            webStarted = true;
+            TaskCompletionSource shutdownRequested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            using CancellationTokenRegistration shutdownRegistration =
+                app.Lifetime.ApplicationStopping.Register(() => shutdownRequested.TrySetResult());
             Task mediaExit = process.WaitForExitAsync(CancellationToken.None);
-            Task first     = await Task.WhenAny(webRun, mediaExit);
-            if (first == mediaExit)
+            Task first     = await Task.WhenAny(shutdownRequested.Task, mediaExit);
+            if (first == mediaExit && !app.Lifetime.ApplicationStopping.IsCancellationRequested)
             {
                 await mediaExit;
                 Log.Error("MediaMTX exited unexpectedly with code {ExitCode}; stopping Hsin", process.ExitCode);
-                await app.StopAsync();
-                await webRun;
                 return 1;
             }
 
-            await webRun;
             return 0;
         }
         finally
         {
             await monitor.DisposeAsync();
-            await process.StopAsync(CancellationToken.None);
+            try
+            {
+                if (webStarted)
+                    await app.StopAsync();
+            }
+            finally
+            {
+                await process.StopAsync(CancellationToken.None);
+            }
         }
     }
 

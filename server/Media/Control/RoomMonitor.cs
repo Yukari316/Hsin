@@ -9,7 +9,8 @@ public sealed class RoomMonitor : IAsyncDisposable
     private readonly        SerilogLogger           logger;
     private readonly        CancellationTokenSource stop      = new();
     private readonly        string                  startupId = Guid.NewGuid().ToString("N");
-    private                 Task?                   worker;
+    private                 CancellationTokenSource? linkedStop;
+    private                 Task?                    worker;
     private                 RoomSnapshot            snapshot = new();
     private                 bool                    disposed;
 
@@ -21,9 +22,17 @@ public sealed class RoomMonitor : IAsyncDisposable
 
     public RoomSnapshot Snapshot => Volatile.Read(ref snapshot);
 
-    public void Start()
+    /// <summary>
+    /// 启动后台房间状态轮询；传入的 <paramref name="cancellationToken"/> 触发后会立即停止后续请求。
+    /// </summary>
+    public void Start(CancellationToken cancellationToken = default)
     {
-        worker ??= Task.Run(PollAsync);
+        if (worker is not null)
+            return;
+
+        linkedStop = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, cancellationToken);
+        CancellationToken token = linkedStop.Token;
+        worker = Task.Run(() => PollAsync(token));
     }
 
     public async ValueTask DisposeAsync()
@@ -33,20 +42,23 @@ public sealed class RoomMonitor : IAsyncDisposable
         await stop.CancelAsync();
         if (worker is not null) await worker;
 
+        linkedStop?.Dispose();
         stop.Dispose();
     }
 
-    private async Task PollAsync()
+    private async Task PollAsync(CancellationToken cancellationToken)
     {
         using PeriodicTimer timer = new(SAMPLE_INTERVAL);
         try
         {
-            do
+            while (!cancellationToken.IsCancellationRequested)
             {
-                await SampleAsync(stop.Token);
-            } while (await timer.WaitForNextTickAsync(stop.Token));
+                await SampleAsync(cancellationToken);
+                if (!await timer.WaitForNextTickAsync(cancellationToken))
+                    break;
+            }
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
     }
@@ -77,6 +89,9 @@ public sealed class RoomMonitor : IAsyncDisposable
         }
         catch (Exception exception)
         {
+            if (cancellationToken.IsCancellationRequested)
+                return;
+
             Volatile.Write(
                 ref snapshot,
                 new RoomSnapshot
